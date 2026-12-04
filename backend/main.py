@@ -73,18 +73,13 @@ app = FastAPI(
     version="1.1.0",
     description="Real-time streaming compliance-engineering conflict prover & architecture synthesizer.",
 )
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
-    allow_origin_regex=r"https://.*\.vercel\.app",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+@app.middleware("http")
+async def add_security_headers(request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
 
 def _extract_data_flows_from_description(description: str, jurisdictions: List[str]) -> List[str]:
     clean_desc = sanitize_text(description, 4000)
