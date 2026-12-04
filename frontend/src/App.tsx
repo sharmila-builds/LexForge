@@ -40,7 +40,11 @@ import type {
   StatuteClause,
 } from './types'
 
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+const API_BASE =
+  import.meta.env.VITE_API_URL ??
+  (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
+    ? 'http://localhost:8000'
+    : '')
 const ALL_JURISDICTIONS: Jurisdiction[] = ['EU', 'India', 'US']
 const MANDATORY_DISCLAIMER = 'COMPLIANCE-ENGINEERING DRAFT ONLY — NOT FORMAL LEGAL COUNSEL'
 

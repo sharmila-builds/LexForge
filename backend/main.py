@@ -1,7 +1,8 @@
 """FastAPI backend for LexForge — Cross-Jurisdictional Regulatory Conflict Resolver."""
 
 from __future__ import annotations
-
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 import asyncio
 import copy
 import json
@@ -1229,3 +1230,13 @@ def reset_corpus() -> Dict[str, Any]:
         "applied_amendments": [],
         "active_corpus": STATE.active_corpus,
     }
+    _FRONTEND_DIST = pathlib.Path(__file__).resolve().parent.parent / "frontend" / "dist"
+if _FRONTEND_DIST.exists():
+    app.mount("/assets", StaticFiles(directory=str(_FRONTEND_DIST / "assets")), name="assets")
+
+    @app.get("/{full_path:path}")
+    def serve_spa(full_path: str):
+        target = _FRONTEND_DIST / full_path
+        if full_path and target.is_file():
+            return FileResponse(str(target))
+        return FileResponse(str(_FRONTEND_DIST / "index.html"))
