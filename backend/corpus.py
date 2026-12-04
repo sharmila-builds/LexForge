@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import copy
-from typing import Any, Dict, List
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
 DISCLAIMER_TEXT = "COMPLIANCE-ENGINEERING DRAFT ONLY — NOT FORMAL LEGAL COUNSEL"
+MAX_UPLOAD_BYTES = 512 * 1024  # 512 KB strict upload ceiling
+ALLOWED_UPLOAD_EXTENSIONS = {".json", ".txt", ".md"}
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_SECTION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{2,64}$")
 
 STATUTE_CORPUS: Dict[str, Dict[str, Any]] = {
     "GDPR-ART-17": {
@@ -314,3 +319,80 @@ def apply_amendment_to_corpus(
         )
 
     return {"corpus": updated, "amendment": amendment}
+
+
+def sanitize_text(value: str, max_len: int = 16000) -> str:
+    """Strip ASCII control characters while preserving printable text and newlines."""
+    cleaned = _CONTROL_CHAR_RE.sub("", value)
+    return cleaned.strip()[:max_len]
+
+
+def infer_statute_category(text: str) -> str:
+    """Deterministically infer regulatory category from statutory clause wording."""
+    lower = text.lower()
+    if any(kw in lower for kw in ("erase", "erasure", "right to be forgotten", "delete personal data")):
+        return "erasure"
+    if any(kw in lower for kw in ("breach", "supervisory authority", "notify", "notification")):
+        return "breach_notification"
+    if any(kw in lower for kw in ("localiz", "zero-export", "servers located within", "cross-border transfer", "residency")):
+        return "localization"
+    if any(kw in lower for kw in ("subpoena", "warrant", "possession, custody, or control", "disclose")):
+        return "disclosure"
+    if any(kw in lower for kw in ("immutable", "non-erasable", "worm", "retain", "retention", "escrow", "preserve")):
+        return "retention"
+    if any(kw in lower for kw in ("high-risk ai", "bias", "training data", "algorithm", "model governance")):
+        return "ai_governance"
+    return "custom_regulatory"
+
+
+def add_statute_to_corpus(
+    active_corpus: Dict[str, Dict[str, Any]],
+    *,
+    section_id: str,
+    jurisdiction: str,
+    title: str,
+    verbatim_text: str,
+    statute_name: Optional[str] = None,
+    obligations: Optional[List[str]] = None,
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Any]]:
+    """Validate, sanitize, and index a user-supplied statute into a copy of active_corpus."""
+    clean_id = sanitize_text(section_id, 64).upper()
+    if not _SECTION_ID_RE.match(clean_id):
+        raise ValueError(
+            "Invalid section_id: use 2-64 alphanumeric, dot, underscore, or hyphen characters (e.g. MAS-TRM-9.1)."
+        )
+
+    clean_jurisdiction = sanitize_text(jurisdiction, 32) or "Global"
+    clean_title = sanitize_text(title, 200)
+    clean_verbatim = sanitize_text(verbatim_text, 20000)
+    clean_statute_name = sanitize_text(statute_name or f"{clean_jurisdiction} Custom Regulatory Clause", 200)
+
+    if len(clean_title) < 3:
+        raise ValueError("Statute title must be at least 3 characters.")
+    if len(clean_verbatim) < 20:
+        raise ValueError("Verbatim legal text must be at least 20 characters.")
+
+    category = infer_statute_category(f"{clean_title} {clean_verbatim}")
+    clean_obligations = [
+        sanitize_text(item, 400) for item in (obligations or []) if sanitize_text(item, 400)
+    ]
+    if not clean_obligations:
+        clean_obligations = [
+            f"Comply strictly with {clean_id} ({clean_jurisdiction}) without weakening locked statutory rights.",
+            f"Enforce verifiable technical controls mapped verbatim to {clean_id}.",
+        ]
+
+    updated = copy.deepcopy(active_corpus)
+    entry: Dict[str, Any] = {
+        "section_id": clean_id,
+        "jurisdiction": clean_jurisdiction,
+        "statute_name": clean_statute_name,
+        "title": clean_title,
+        "category": category,
+        "locked_right": category in {"erasure", "breach_notification"},
+        "custom_uploaded": True,
+        "verbatim_text": clean_verbatim,
+        "obligations": clean_obligations,
+    }
+    updated[clean_id] = entry
+    return updated, copy.deepcopy(entry)

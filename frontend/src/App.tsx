@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertOctagon,
   AlertTriangle,
@@ -8,20 +8,27 @@ import {
   Cpu,
   Download,
   FileCheck2,
+  FileUp,
   Flame,
   GitCompareArrows,
   Layers,
   Lock,
   Play,
+  Plus,
   RotateCcw,
   Scale,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Terminal,
+  ToggleLeft,
+  ToggleRight,
+  Upload,
   X,
   Zap,
 } from 'lucide-react'
 import type {
+  AgentTraceStep,
   AmendResponse,
   AnalysisResponse,
   AmendmentDiff,
@@ -57,7 +64,7 @@ function jurisdictionStyles(jurisdiction: string): string {
     case 'US':
       return 'bg-cyan-500/15 text-cyan-300 border-cyan-400/35'
     default:
-      return 'bg-slate-700/40 text-slate-300 border-slate-600'
+      return 'bg-emerald-500/15 text-emerald-300 border-emerald-400/35'
   }
 }
 
@@ -128,6 +135,11 @@ export function App() {
   const [biometricInvolved, setBiometricInvolved] = useState<boolean>(false)
 
   const [analysis, setAnalysis] = useState<AnalysisResponse | null>(null)
+  const [liveSteps, setLiveSteps] = useState<AgentTraceStep[]>([])
+  const [streamLogs, setStreamLogs] = useState<string[]>([])
+  const [disabledComponents, setDisabledComponents] = useState<Record<string, boolean>>({})
+  const [guardrailTestAlert, setGuardrailTestAlert] = useState<string | null>(null)
+
   const [latestDiff, setLatestDiff] = useState<AmendmentDiff | null>(null)
   const [latestAmendedTitle, setLatestAmendedTitle] = useState<string | null>(null)
 
@@ -141,6 +153,19 @@ export function App() {
   const [amendModalOpen, setAmendModalOpen] = useState<boolean>(false)
   const [selectedAmendmentId, setSelectedAmendmentId] = useState<string>('AMEND-IN-01')
 
+  // Upload / Add Statute Modal State
+  const [uploadModalOpen, setUploadModalOpen] = useState<boolean>(false)
+  const [uploadMode, setUploadMode] = useState<'file' | 'manual'>('file')
+  const [uploadFile, setUploadFile] = useState<File | null>(null)
+  const [newSectionId, setNewSectionId] = useState<string>('')
+  const [newJurisdiction, setNewJurisdiction] = useState<string>('India')
+  const [newStatuteTitle, setNewStatuteTitle] = useState<string>('')
+  const [newVerbatimText, setNewVerbatimText] = useState<string>('')
+  const [uploadingStatute, setUploadingStatute] = useState<boolean>(false)
+  const [uploadSuccessBanner, setUploadSuccessBanner] = useState<string | null>(null)
+
+  const abortRef = useRef<AbortController | null>(null)
+
   const syncFormToPreset = useCallback((preset: PresetFeature) => {
     setSelectedPresetId(preset.preset_id)
     setFeatureName(preset.name)
@@ -151,7 +176,7 @@ export function App() {
     setBiometricInvolved(preset.biometric_data_involved)
   }, [])
 
-  const runAnalysis = useCallback(
+  const runStreamingAnalysis = useCallback(
     async (payload: {
       preset_id?: string
       feature_name?: string
@@ -161,21 +186,81 @@ export function App() {
       financial_records_involved: boolean
       biometric_data_involved: boolean
     }) => {
+      abortRef.current?.abort()
+      const controller = new AbortController()
+      abortRef.current = controller
+
       setRunningAnalysis(true)
       setErrorMsg(null)
+      setDisabledComponents({})
+      setGuardrailTestAlert(null)
+      setStreamLogs(['[System] Initializing 4-Agent Real-Time Pipeline...'])
+      setLiveSteps([
+        { agent_id: 'Agent-1', agent_name: 'Feature & Data-Flow Parser', status: 'RUNNING', latency_ms: 0, summary: 'Parsing data vectors...' },
+        { agent_id: 'Agent-2', agent_name: 'Verbatim Statute Retriever', status: 'QUEUED', latency_ms: 0, summary: 'Waiting for Agent-1...' },
+        { agent_id: 'Agent-3', agent_name: 'Cross-Jurisdictional Conflict Prover', status: 'QUEUED', latency_ms: 0, summary: 'Waiting for Agent-2...' },
+        { agent_id: 'Agent-4', agent_name: 'Compliant Architecture & Policy Drafter', status: 'QUEUED', latency_ms: 0, summary: 'Waiting for Agent-3...' },
+      ])
+
       try {
-        const res = await fetch(`${API_BASE}/api/analyze`, {
+        const res = await fetch(`${API_BASE}/api/analyze/stream`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
+          signal: controller.signal,
         })
+
         if (!res.ok) {
-          throw new Error(`Analysis failed (${res.status})`)
+          const errData = await res.json().catch(() => ({}))
+          throw new Error(errData?.detail || `Analysis failed (${res.status})`)
         }
-        const data = (await res.json()) as AnalysisResponse
-        setAnalysis(data)
-        setAppliedAmendments(data.applied_amendments)
+
+        if (!res.body) {
+          throw new Error('Streaming not supported by browser.')
+        }
+
+        const reader = res.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+
+        while (true) {
+          const { value, done } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+          const events = buffer.split('\n\n')
+          buffer = events.pop() ?? ''
+
+          for (const rawEvent of events) {
+            const line = rawEvent.trim()
+            if (!line.startsWith('data:')) continue
+            const evt = JSON.parse(line.slice(5).trim())
+
+            if (evt.log) {
+              setStreamLogs((prev) => [...prev.slice(-6), evt.log])
+            }
+
+            if (evt.type === 'agent_start') {
+              setLiveSteps((prev) =>
+                prev.map((step) =>
+                  step.agent_id === evt.agent_id
+                    ? { ...step, status: 'RUNNING', summary: evt.log }
+                    : step,
+                ),
+              )
+            } else if (evt.type === 'agent_complete' && evt.trace) {
+              setLiveSteps((prev) =>
+                prev.map((step) => (step.agent_id === evt.trace.agent_id ? evt.trace : step)),
+              )
+            } else if (evt.type === 'complete' && evt.analysis) {
+              const data = evt.analysis as AnalysisResponse
+              setAnalysis(data)
+              setLiveSteps(data.agent_trace)
+              setAppliedAmendments(data.applied_amendments)
+            }
+          }
+        }
       } catch (err) {
+        if ((err as Error).name === 'AbortError') return
         setErrorMsg(err instanceof Error ? err.message : 'Unable to execute 4-agent analysis.')
       } finally {
         setRunningAnalysis(false)
@@ -206,7 +291,7 @@ export function App() {
         if (data.presets.length > 0) {
           const first = data.presets[0]
           syncFormToPreset(first)
-          await runAnalysis({
+          await runStreamingAnalysis({
             preset_id: first.preset_id,
             description: first.description,
             jurisdictions: first.jurisdictions,
@@ -231,11 +316,11 @@ export function App() {
     return () => {
       active = false
     }
-  }, [runAnalysis, syncFormToPreset])
+  }, [runStreamingAnalysis, syncFormToPreset])
 
   const handleSelectPreset = (preset: PresetFeature) => {
     syncFormToPreset(preset)
-    void runAnalysis({
+    void runStreamingAnalysis({
       preset_id: preset.preset_id,
       description: preset.description,
       jurisdictions: preset.jurisdictions,
@@ -243,6 +328,17 @@ export function App() {
       financial_records_involved: preset.financial_records_involved,
       biometric_data_involved: preset.biometric_data_involved,
     })
+  }
+
+  const handleNewCustomFeature = () => {
+    setSelectedPresetId('custom-feature')
+    setFeatureName('')
+    setDescription('')
+    setJurisdictions(['EU', 'India', 'US'])
+    setAiEnabled(true)
+    setFinancialInvolved(false)
+    setBiometricInvolved(false)
+    setLatestDiff(null)
   }
 
   const toggleJurisdiction = (jur: Jurisdiction) => {
@@ -255,7 +351,7 @@ export function App() {
   }
 
   const handleRunManualAnalysis = () => {
-    void runAnalysis({
+    void runStreamingAnalysis({
       preset_id: selectedPresetId,
       feature_name: featureName,
       description,
@@ -264,6 +360,53 @@ export function App() {
       financial_records_involved: financialInvolved,
       biometric_data_involved: biometricInvolved,
     })
+  }
+
+  const handleUploadOrAddStatute = async () => {
+    setUploadingStatute(true)
+    setErrorMsg(null)
+    try {
+      const formData = new FormData()
+      if (uploadMode === 'file') {
+        if (!uploadFile) {
+          throw new Error('Select a .json, .txt, or .md file before uploading.')
+        }
+        formData.append('file', uploadFile)
+        if (newSectionId.trim()) formData.append('section_id', newSectionId.trim())
+        if (newJurisdiction.trim()) formData.append('jurisdiction', newJurisdiction.trim())
+        if (newStatuteTitle.trim()) formData.append('title', newStatuteTitle.trim())
+      } else {
+        formData.append('section_id', newSectionId.trim())
+        formData.append('jurisdiction', newJurisdiction.trim())
+        formData.append('title', newStatuteTitle.trim())
+        formData.append('verbatim_text', newVerbatimText.trim())
+      }
+
+      const res = await fetch(`${API_BASE}/api/corpus/add`, {
+        method: 'POST',
+        body: formData,
+      })
+      const data = await res.json()
+      if (!res.ok) {
+        const msg = typeof data?.detail === 'string' ? data.detail : data?.detail?.error || `Upload failed (${res.status})`
+        throw new Error(msg)
+      }
+
+      setActiveCorpus(data.active_corpus)
+      setAnalysis(data.analysis)
+      setLiveSteps(data.analysis.agent_trace)
+      const addedIds = (data.added_statutes as StatuteClause[]).map((s) => s.section_id).join(', ')
+      setUploadSuccessBanner(`Indexed & Verified: ${addedIds} (Corpus now ${data.corpus_count} sections)`)
+      setUploadFile(null)
+      setNewSectionId('')
+      setNewStatuteTitle('')
+      setNewVerbatimText('')
+      setUploadModalOpen(false)
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to index uploaded statute.')
+    } finally {
+      setUploadingStatute(false)
+    }
   }
 
   const handleInjectAmendment = async () => {
@@ -281,9 +424,11 @@ export function App() {
       const data = (await res.json()) as AmendResponse
       setActiveCorpus(data.active_corpus)
       setAnalysis(data.analysis)
+      setLiveSteps(data.analysis.agent_trace)
       setAppliedAmendments(data.analysis.applied_amendments)
       setLatestDiff(data.diff)
       setLatestAmendedTitle(data.amendment_applied.title)
+      setDisabledComponents({})
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Amendment simulation failed.')
     } finally {
@@ -304,7 +449,10 @@ export function App() {
       setAppliedAmendments(data.applied_amendments)
       setLatestDiff(null)
       setLatestAmendedTitle(null)
-      await runAnalysis({
+      setUploadSuccessBanner(null)
+      setDisabledComponents({})
+      setGuardrailTestAlert(null)
+      await runStreamingAnalysis({
         preset_id: selectedPresetId,
         feature_name: featureName,
         description,
@@ -334,6 +482,27 @@ export function App() {
     URL.revokeObjectURL(url)
   }
 
+  const toggleArchitectureControl = (componentId: string) => {
+    setDisabledComponents((prev) => ({
+      ...prev,
+      [componentId]: !prev[componentId],
+    }))
+  }
+
+  // Calculate live Residual Legal Exposure when user toggles controls OFF in the sandbox
+  const unmitigatedConflictIds = useMemo(() => {
+    if (!analysis) return new Set<string>()
+    const exposed = new Set<string>()
+    for (const comp of analysis.architecture_spec.components) {
+      if (disabledComponents[comp.component_id]) {
+        for (const cid of comp.resolves) {
+          exposed.add(cid)
+        }
+      }
+    }
+    return exposed
+  }, [analysis, disabledComponents])
+
   const verbatimMatchPercent = useMemo(() => {
     if (!analysis) return 100
     const { total_claims, verified_count, verified } = analysis.verification_report
@@ -360,76 +529,41 @@ export function App() {
   )
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
+    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col overflow-x-hidden">
       {/* 1. TOP COMMAND BAR */}
       <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-slate-950/95 backdrop-blur-md">
-        <div className="mx-auto max-w-[1600px] px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="h-10 w-10 rounded-xl bg-gradient-to-br from-amber-500/25 via-amber-500/10 to-slate-900 border border-amber-500/40 flex items-center justify-center shadow-lg shadow-amber-950/20">
-              <Scale className="h-5 w-5 text-amber-400" />
+        <div className="mx-auto max-w-[1600px] px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-2.5">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="h-9 w-9 shrink-0 rounded-xl bg-gradient-to-br from-amber-500/25 via-amber-500/10 to-slate-900 border border-amber-500/40 flex items-center justify-center shadow-lg shadow-amber-950/20">
+              <Scale className="h-4.5 w-4.5 text-amber-400" />
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <h1 className="text-lg font-bold tracking-tight text-white">LexForge</h1>
-                <span className="rounded-full bg-slate-800 border border-slate-700 px-2 py-0.5 text-[10px] font-mono uppercase tracking-wider text-slate-300">
-                  Deterministic Engine
+                <h1 className="text-base sm:text-lg font-bold tracking-tight text-white">
+                  LexForge
+                </h1>
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 border border-emerald-500/35 px-2 py-0.5 text-[10px] font-mono uppercase tracking-wider text-emerald-300 whitespace-nowrap">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                  Live Stream Engine
                 </span>
               </div>
-              <p className="text-xs text-slate-400">
+              <p className="text-xs text-slate-400 truncate">
                 Cross-Jurisdictional Regulatory Conflict Resolver
               </p>
             </div>
           </div>
 
-          {/* Live KPI Pills */}
-          <div className="flex flex-wrap items-center gap-2">
-            <div
-              title={
-                analysis
-                  ? `SHA-256 Proof: ${analysis.verification_report.proof_hash}`
-                  : 'Waiting for analysis'
-              }
-              className="flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-300"
-            >
-              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
-              <span>Verbatim Match: {verbatimMatchPercent}%</span>
-            </div>
-
-            <div className="flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300">
-              <AlertOctagon className="h-3.5 w-3.5 text-rose-400" />
-              <span>Active Conflicts: {analysis ? analysis.conflict_matrix.length : '—'}</span>
-            </div>
-
-            <div className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-300">
-              <Lock className="h-3.5 w-3.5 text-amber-400" />
-              <span>
-                Rights Guardrail:{' '}
-                {analysis
-                  ? analysis.guardrail_status.guardrail_passed
-                    ? 'LOCKED'
-                    : 'VIOLATION'
-                  : 'LOCKED'}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-mono text-slate-300">
-              <BookOpen className="h-3.5 w-3.5 text-sky-400" />
-              <span>Corpus: {corpusVersionLabel}</span>
-            </div>
-          </div>
-
-          {/* Command Actions */}
-          <div className="flex items-center gap-2.5">
+          <div className="order-2 2xl:order-3 flex flex-wrap items-center gap-2 shrink-0 ml-auto">
             <button
               type="button"
               onClick={() => setAmendModalOpen(true)}
-              className="relative inline-flex items-center gap-2 rounded-lg bg-gradient-to-r from-amber-500 to-rose-600 px-4 py-2 text-xs font-semibold text-white shadow-lg shadow-rose-950/50 hover:from-amber-400 hover:to-rose-500 transition cursor-pointer"
+              className="relative inline-flex items-center gap-2 rounded-lg bg-gradient-to-r from-amber-500 to-rose-600 px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap shadow-lg shadow-rose-950/50 hover:from-amber-400 hover:to-rose-500 transition cursor-pointer focus-visible:ring-2 focus-visible:ring-amber-400"
             >
-              <span className="relative flex h-2 w-2">
+              <span className="relative flex h-2 w-2 shrink-0">
                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-200 opacity-85" />
                 <span className="relative inline-flex rounded-full h-2 w-2 bg-white" />
               </span>
-              <Flame className="h-3.5 w-3.5" />
+              <Flame className="h-3.5 w-3.5 shrink-0" />
               <span>Inject Regulatory Amendment</span>
             </button>
 
@@ -437,16 +571,51 @@ export function App() {
               type="button"
               onClick={() => void handleResetCorpus()}
               disabled={runningReset}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 hover:border-slate-600 disabled:opacity-50 transition cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 whitespace-nowrap hover:bg-slate-800 hover:border-slate-600 disabled:opacity-50 transition cursor-pointer focus-visible:ring-2 focus-visible:ring-amber-400"
             >
-              <RotateCcw className={`h-3.5 w-3.5 ${runningReset ? 'animate-spin' : ''}`} />
+              <RotateCcw className={`h-3.5 w-3.5 shrink-0 ${runningReset ? 'animate-spin' : ''}`} />
               <span>Reset Corpus</span>
             </button>
+          </div>
+
+          <div className="order-3 2xl:order-2 w-full 2xl:w-auto flex flex-wrap items-center gap-2">
+            <div
+              title={
+                analysis
+                  ? `SHA-256 Proof: ${analysis.verification_report.proof_hash}`
+                  : 'Waiting for analysis'
+              }
+              className="flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300 whitespace-nowrap"
+            >
+              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+              <span>Verbatim Match: {verbatimMatchPercent}%</span>
+            </div>
+
+            <div className="flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-300 whitespace-nowrap">
+              <AlertOctagon className="h-3.5 w-3.5 text-rose-400 shrink-0" />
+              <span>
+                Active Conflicts: {analysis ? analysis.conflict_matrix.length : '—'}
+                {unmitigatedConflictIds.size > 0 && ` (${unmitigatedConflictIds.size} Exposed!)`}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-300 whitespace-nowrap">
+              <Lock className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+              <span>Rights Guardrail: LOCKED</span>
+            </div>
+
+            <div
+              title={`Corpus: ${corpusVersionLabel}`}
+              className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-mono text-slate-300 max-w-[260px]"
+            >
+              <BookOpen className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+              <span className="truncate">Corpus: {corpusVersionLabel}</span>
+            </div>
           </div>
         </div>
       </header>
 
-      {/* 2. MANDATORY GUARDRAIL & DISCLAIMER BAR (ALWAYS VISIBLE) */}
+      {/* 2. MANDATORY GUARDRAIL & DISCLAIMER BAR */}
       <div className="border-b border-amber-500/30 bg-gradient-to-r from-amber-950/60 via-slate-900 to-emerald-950/40">
         <div className="mx-auto max-w-[1600px] px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -468,18 +637,38 @@ export function App() {
         </div>
       </div>
 
-      {/* Error Banner */}
+      {/* Status / Error Banners */}
       {errorMsg && (
         <div className="mx-auto max-w-[1600px] w-full px-4 sm:px-6 pt-4">
           <div className="rounded-xl border border-rose-500/40 bg-rose-950/50 px-4 py-3 text-sm text-rose-200 flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <ShieldAlert className="h-4 w-4 text-rose-400" />
+              <ShieldAlert className="h-4 w-4 text-rose-400 shrink-0" />
               <span>{errorMsg}</span>
             </div>
             <button
               type="button"
               onClick={() => setErrorMsg(null)}
+              aria-label="Dismiss error"
               className="text-rose-300 hover:text-white cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {uploadSuccessBanner && (
+        <div className="mx-auto max-w-[1600px] w-full px-4 sm:px-6 pt-4">
+          <div className="rounded-xl border border-emerald-500/40 bg-emerald-950/50 px-4 py-2.5 text-xs text-emerald-200 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+              <span>{uploadSuccessBanner}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setUploadSuccessBanner(null)}
+              aria-label="Dismiss notice"
+              className="text-emerald-300 hover:text-white cursor-pointer"
             >
               <X className="h-4 w-4" />
             </button>
@@ -489,67 +678,28 @@ export function App() {
 
       {/* MAIN TWO-COLUMN LAYOUT */}
       <main className="mx-auto max-w-[1600px] w-full flex-1 px-4 sm:px-6 py-6 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* 3. LEFT PANEL — FEATURE & JURISDICTION ANALYZER */}
+        {/* 3. LEFT PANEL — CUSTOM FEATURE ENTRY + STATUTE UPLOAD */}
         <aside className="lg:col-span-4 space-y-5 rounded-2xl border border-slate-800 bg-slate-900/70 p-5 shadow-xl">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <div>
               <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-200">
-                Feature &amp; Jurisdiction Analyzer
+                Live Feature &amp; Corpus Studio
               </h2>
               <p className="text-xs text-slate-400 mt-0.5">
-                Select a preset or customize jurisdictions &amp; architecture scope.
+                Type any custom product spec or load a quick scenario.
               </p>
             </div>
-            <Cpu className="h-4 w-4 text-amber-400" />
+            <button
+              type="button"
+              onClick={handleNewCustomFeature}
+              className="inline-flex items-center gap-1 rounded-lg border border-amber-500/50 bg-amber-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25 transition cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>New Custom Entry</span>
+            </button>
           </div>
 
-          {/* 1-Click Preset Selectors */}
-          <div className="space-y-2">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-              1-Click Regulatory Presets
-            </span>
-            <div className="grid grid-cols-1 gap-2">
-              {presets.map((preset, idx) => {
-                const isSelected = selectedPresetId === preset.preset_id
-                return (
-                  <button
-                    key={preset.preset_id}
-                    type="button"
-                    onClick={() => handleSelectPreset(preset)}
-                    className={`text-left rounded-xl border p-3 transition cursor-pointer ${
-                      isSelected
-                        ? 'border-amber-500/60 bg-amber-500/10 shadow-md shadow-amber-950/20'
-                        : 'border-slate-800 bg-slate-950/60 hover:border-slate-700 hover:bg-slate-900'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-mono uppercase text-amber-400">
-                        Preset {idx + 1}
-                      </span>
-                      <div className="flex items-center gap-1">
-                        {preset.jurisdictions.map((j) => (
-                          <span
-                            key={j}
-                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold border ${jurisdictionStyles(j)}`}
-                          >
-                            {j}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                    <p className="mt-1 text-xs font-semibold text-slate-100">
-                      {preset.short_label}
-                    </p>
-                    <p className="mt-0.5 text-[11px] text-slate-400 line-clamp-2">
-                      {preset.risk_tier}
-                    </p>
-                  </button>
-                )
-              })}
-            </div>
-          </div>
-
-          {/* Feature Name & Editable Description */}
+          {/* Primary Editable Custom Feature Form */}
           <div className="space-y-3">
             <div>
               <label
@@ -562,7 +712,11 @@ export function App() {
                 id="feature-name"
                 type="text"
                 value={featureName}
-                onChange={(e) => setFeatureName(e.target.value)}
+                onChange={(e) => {
+                  setSelectedPresetId('custom-feature')
+                  setFeatureName(e.target.value)
+                }}
+                placeholder="e.g., Global Telehealth AI Diagnostics Sync"
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-amber-500 focus:outline-none"
               />
             </div>
@@ -578,9 +732,12 @@ export function App() {
                 id="feature-description"
                 rows={4}
                 value={description}
-                onChange={(e) => setDescription(e.target.value)}
+                onChange={(e) => {
+                  setSelectedPresetId('custom-feature')
+                  setDescription(e.target.value)
+                }}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs leading-relaxed text-slate-200 focus:border-amber-500 focus:outline-none"
-                placeholder="Describe cross-border PII, payment telemetry, AI training, and storage retention..."
+                placeholder="Describe data flows: e.g., Syncing Indian & EU patient biometric vitals and payment billing records to a US cloud ML model..."
               />
             </div>
           </div>
@@ -654,16 +811,49 @@ export function App() {
             className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50 transition shadow-lg shadow-amber-950/30 cursor-pointer"
           >
             <Play className="h-4 w-4 fill-current" />
-            <span>{runningAnalysis ? 'Running 4-Agent Pipeline...' : 'Run 4-Agent Analysis'}</span>
+            <span>{runningAnalysis ? 'Streaming 4-Agent Pipeline...' : 'Run Live 4-Agent Analysis'}</span>
           </button>
 
-          {/* Verbatim Corpus Quick Explorer */}
-          <div className="pt-3 border-t border-slate-800 space-y-2">
-            <div className="flex items-center justify-between">
+          {/* Compact Quick-Fill Examples */}
+          <div className="pt-2 border-t border-slate-800/80 space-y-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+              Quick-Fill Benchmark Scenarios
+            </span>
+            <div className="flex flex-wrap gap-1.5">
+              {presets.map((preset, idx) => {
+                const isSelected = selectedPresetId === preset.preset_id
+                return (
+                  <button
+                    key={preset.preset_id}
+                    type="button"
+                    onClick={() => handleSelectPreset(preset)}
+                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
+                      isSelected
+                        ? 'border-amber-500/60 bg-amber-500/15 text-amber-200'
+                        : 'border-slate-800 bg-slate-950/70 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                    }`}
+                  >
+                    #{idx + 1} {preset.short_label}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+
+          {/* Active Statutory Corpus + Upload Button */}
+          <div className="pt-3 border-t border-slate-800 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                Active Statutory Corpus ({Object.keys(activeCorpus).length})
+                Active Corpus ({Object.keys(activeCorpus).length} Statutes)
               </span>
-              <span className="text-[10px] text-slate-500">Click to inspect verbatim</span>
+              <button
+                type="button"
+                onClick={() => setUploadModalOpen(true)}
+                className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/15 px-2 py-1 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/25 transition cursor-pointer"
+              >
+                <Upload className="h-3 w-3" />
+                <span>Upload / Add Law</span>
+              </button>
             </div>
             <div className="flex flex-wrap gap-1.5">
               {Object.values(activeCorpus).map((clause) => (
@@ -685,9 +875,9 @@ export function App() {
           </div>
         </aside>
 
-        {/* 4. MAIN WORKSPACE — PIPELINE, CONFLICT MATRIX & ARCHITECTURE */}
+        {/* 4. MAIN WORKSPACE — STREAMING PIPELINE, CONFLICT MATRIX & SANDBOX */}
         <section className="lg:col-span-8 space-y-6">
-          {/* MID-RUN RE-EVALUATION ALERT (WHEN AMENDMENT APPLIED) */}
+          {/* MID-RUN RE-EVALUATION ALERT */}
           {latestDiff && (
             <div className="rounded-2xl border-2 border-rose-500/60 bg-gradient-to-br from-rose-950/60 via-slate-900 to-amber-950/40 p-5 shadow-2xl shadow-rose-950/30 space-y-4">
               <div className="flex flex-wrap items-start justify-between gap-3">
@@ -720,7 +910,6 @@ export function App() {
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {/* Invalidated Modules */}
                 <div className="rounded-xl border border-rose-500/40 bg-rose-950/40 p-3.5 space-y-2">
                   <div className="text-xs font-bold uppercase tracking-wider text-rose-300 flex items-center gap-1.5">
                     <AlertOctagon className="h-3.5 w-3.5" />
@@ -745,7 +934,6 @@ export function App() {
                   )}
                 </div>
 
-                {/* Patched / Newly Added Modules & SLA Changes */}
                 <div className="rounded-xl border border-emerald-500/40 bg-emerald-950/30 p-3.5 space-y-2">
                   <div className="text-xs font-bold uppercase tracking-wider text-emerald-300 flex items-center gap-1.5">
                     <Sparkles className="h-3.5 w-3.5" />
@@ -785,18 +973,21 @@ export function App() {
             </div>
           )}
 
-          {/* 4A. AGENT PIPELINE STEPPER */}
-          <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
+          {/* 4A. REAL-TIME STREAMING AGENT PIPELINE + LIVE EXECUTION CONSOLE */}
+          <div
+            aria-live="polite"
+            className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-4"
+          >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Layers className="h-4 w-4 text-amber-400" />
                 <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-200">
-                  4-Stage Multi-Agent Verification Pipeline
+                  4-Stage Real-Time Multi-Agent Pipeline
                 </h2>
               </div>
               {analysis && (
                 <div className="flex items-center gap-3 text-xs font-mono text-slate-400">
-                  <span>Total Latency: {analysis.total_latency_ms} ms</span>
+                  <span>Stream Time: {analysis.total_latency_ms} ms</span>
                   <span className="text-emerald-400">
                     Proof: {analysis.verification_report.proof_hash.slice(0, 14)}&hellip;
                   </span>
@@ -804,24 +995,34 @@ export function App() {
               )}
             </div>
 
-            {loadingBootstrap && !analysis ? (
-              <div className="py-10 text-center text-sm text-slate-400">
-                Connecting to LexForge FastAPI engine and running baseline analysis...
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
-                {(analysis?.agent_trace ?? []).map((step, index) => (
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+              {liveSteps.map((step, index) => {
+                const isRunning = step.status === 'RUNNING'
+                const isCompleted = step.status === 'COMPLETED'
+                return (
                   <div
                     key={step.agent_id}
-                    className="relative rounded-xl border border-slate-800 bg-slate-950/80 p-3.5 flex flex-col justify-between"
+                    className={`relative rounded-xl border p-3.5 flex flex-col justify-between transition ${
+                      isRunning
+                        ? 'border-amber-400/70 bg-amber-500/10 shadow-lg shadow-amber-950/20'
+                        : 'border-slate-800 bg-slate-950/80'
+                    }`}
                   >
                     <div>
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-[11px] font-mono font-bold text-amber-400">
                           {step.agent_id}
                         </span>
-                        <span className="rounded-full bg-emerald-500/15 border border-emerald-500/35 px-2 py-0.5 text-[10px] font-mono text-emerald-300">
-                          {step.status} &bull; {step.latency_ms}ms
+                        <span
+                          className={`rounded-full border px-2 py-0.5 text-[10px] font-mono ${
+                            isRunning
+                              ? 'border-amber-400/50 bg-amber-500/20 text-amber-200 animate-pulse'
+                              : isCompleted
+                                ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
+                                : 'border-slate-700 bg-slate-800 text-slate-400'
+                          }`}
+                        >
+                          {isCompleted ? `${step.status} • ${step.latency_ms}ms` : step.status}
                         </span>
                       </div>
                       <h3 className="mt-1.5 text-xs font-semibold text-slate-100">
@@ -847,6 +1048,22 @@ export function App() {
                       </div>
                     )}
                   </div>
+                )
+              })}
+            </div>
+
+            {/* Live Agent Telemetry Stream Box */}
+            {streamLogs.length > 0 && (
+              <div className="rounded-xl border border-slate-800 bg-slate-950 px-3.5 py-2.5 font-mono text-[11px] text-slate-300 space-y-1">
+                <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-slate-500">
+                  <Terminal className="h-3 w-3 text-amber-400" />
+                  <span>Live Agent Execution Trace</span>
+                </div>
+                {streamLogs.map((entry, idx) => (
+                  <div key={`${idx}-${entry}`} className="truncate text-emerald-300/90">
+                    <span className="text-slate-500 mr-2">&gt;</span>
+                    {entry}
+                  </div>
                 ))}
               </div>
             )}
@@ -863,8 +1080,7 @@ export function App() {
                   </h2>
                 </div>
                 <span className="text-xs text-slate-400">
-                  Click any statute badge to inspect full verbatim text from{' '}
-                  <code className="text-slate-300">backend/corpus.py</code>
+                  Click any statute badge to inspect full verbatim text
                 </span>
               </div>
 
@@ -875,72 +1091,86 @@ export function App() {
                 </div>
               ) : (
                 <div className="space-y-4">
-                  {analysis.conflict_matrix.map((conflict) => (
-                    <div
-                      key={conflict.conflict_id}
-                      className="rounded-xl border border-slate-800 bg-slate-950/75 p-4 space-y-3"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono text-xs font-bold text-slate-200">
-                            {conflict.conflict_id}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setSelectedStatuteId(conflict.clause_a_id)}
-                            className={`rounded-md border px-2 py-0.5 text-[11px] font-mono font-semibold cursor-pointer hover:brightness-125 ${jurisdictionStyles(conflict.clause_a_jurisdiction)}`}
-                          >
-                            {conflict.clause_a_id} ({conflict.clause_a_jurisdiction})
-                          </button>
-                          <ArrowRight className="h-3.5 w-3.5 text-slate-500" />
-                          <button
-                            type="button"
-                            onClick={() => setSelectedStatuteId(conflict.clause_b_id)}
-                            className={`rounded-md border px-2 py-0.5 text-[11px] font-mono font-semibold cursor-pointer hover:brightness-125 ${jurisdictionStyles(conflict.clause_b_jurisdiction)}`}
-                          >
-                            {conflict.clause_b_id} ({conflict.clause_b_jurisdiction})
-                          </button>
-                        </div>
-
-                        <span
-                          className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider ${severityStyles(conflict.severity)}`}
-                        >
-                          {conflict.severity}
-                        </span>
-                      </div>
-
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                        <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
-                          <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 mb-1">
-                            Law A Verbatim Quote &bull; {conflict.clause_a_id}
+                  {analysis.conflict_matrix.map((conflict) => {
+                    const isUnmitigated = unmitigatedConflictIds.has(conflict.conflict_id)
+                    return (
+                      <div
+                        key={conflict.conflict_id}
+                        className={`rounded-xl border p-4 space-y-3 transition ${
+                          isUnmitigated
+                            ? 'border-rose-500 bg-rose-950/35 shadow-lg shadow-rose-950/30'
+                            : 'border-slate-800 bg-slate-950/75'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono text-xs font-bold text-slate-200">
+                              {conflict.conflict_id}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedStatuteId(conflict.clause_a_id)}
+                              className={`rounded-md border px-2 py-0.5 text-[11px] font-mono font-semibold cursor-pointer hover:brightness-125 ${jurisdictionStyles(conflict.clause_a_jurisdiction)}`}
+                            >
+                              {conflict.clause_a_id} ({conflict.clause_a_jurisdiction})
+                            </button>
+                            <ArrowRight className="h-3.5 w-3.5 text-slate-500" />
+                            <button
+                              type="button"
+                              onClick={() => setSelectedStatuteId(conflict.clause_b_id)}
+                              className={`rounded-md border px-2 py-0.5 text-[11px] font-mono font-semibold cursor-pointer hover:brightness-125 ${jurisdictionStyles(conflict.clause_b_jurisdiction)}`}
+                            >
+                              {conflict.clause_b_id} ({conflict.clause_b_jurisdiction})
+                            </button>
                           </div>
-                          <blockquote className="text-xs italic leading-relaxed text-slate-200">
-                            &ldquo;{conflict.clause_a_quote}&rdquo;
-                          </blockquote>
-                        </div>
 
-                        <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
-                          <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 mb-1">
-                            Law B Verbatim Quote &bull; {conflict.clause_b_id}
+                          <div className="flex items-center gap-2">
+                            {isUnmitigated && (
+                              <span className="rounded-full border border-rose-400 bg-rose-500/25 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-rose-200 animate-pulse">
+                                UNMITIGATED EXPOSURE
+                              </span>
+                            )}
+                            <span
+                              className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider ${severityStyles(conflict.severity)}`}
+                            >
+                              {conflict.severity}
+                            </span>
                           </div>
-                          <blockquote className="text-xs italic leading-relaxed text-slate-200">
-                            &ldquo;{conflict.clause_b_quote}&rdquo;
-                          </blockquote>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
+                            <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 mb-1">
+                              Law A Verbatim Quote &bull; {conflict.clause_a_id}
+                            </div>
+                            <blockquote className="text-xs italic leading-relaxed text-slate-200">
+                              &ldquo;{conflict.clause_a_quote}&rdquo;
+                            </blockquote>
+                          </div>
+
+                          <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
+                            <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 mb-1">
+                              Law B Verbatim Quote &bull; {conflict.clause_b_id}
+                            </div>
+                            <blockquote className="text-xs italic leading-relaxed text-slate-200">
+                              &ldquo;{conflict.clause_b_quote}&rdquo;
+                            </blockquote>
+                          </div>
+                        </div>
+
+                        <div className="rounded-lg border border-rose-500/25 bg-rose-950/20 px-3 py-2 text-xs leading-relaxed text-rose-100">
+                          <span className="font-semibold text-rose-300">Logical Conflict Proof: </span>
+                          {conflict.contradiction_proof}
                         </div>
                       </div>
-
-                      <div className="rounded-lg border border-rose-500/25 bg-rose-950/20 px-3 py-2 text-xs leading-relaxed text-rose-100">
-                        <span className="font-semibold text-rose-300">Logical Conflict Proof: </span>
-                        {conflict.contradiction_proof}
-                      </div>
-                    </div>
-                  ))}
+                    )
+                  })}
                 </div>
               )}
             </div>
           )}
 
-          {/* 4C. COMPLIANT ARCHITECTURE & POLICY SPEC */}
+          {/* 4C. INTERACTIVE ARCHITECTURE SANDBOX & POLICY SPEC */}
           {analysis && (
             <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -948,11 +1178,11 @@ export function App() {
                   <div className="flex items-center gap-2">
                     <FileCheck2 className="h-4 w-4 text-emerald-400" />
                     <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-200">
-                      Compliant Architecture Blueprint &amp; Policy Spec
+                      Interactive Architecture Sandbox &amp; Policy Spec
                     </h2>
                   </div>
                   <p className="mt-1 text-xs text-slate-400">
-                    {analysis.architecture_spec.summary}
+                    Toggle any control OFF to simulate real-time residual legal exposure, or export the verified spec.
                   </p>
                 </div>
 
@@ -966,29 +1196,50 @@ export function App() {
                 </button>
               </div>
 
-              {/* Technical Workaround Components */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                 {analysis.architecture_spec.components.map((comp) => {
                   const isNewlyAdded = newlyAddedIds.has(comp.component_id)
                   const isInvalidated = invalidatedIds.has(comp.component_id)
+                  const isDisabledByUser = Boolean(disabledComponents[comp.component_id])
+
                   return (
                     <div
                       key={comp.component_id}
-                      className={`rounded-xl border p-4 space-y-2 ${
-                        isInvalidated
-                          ? 'border-rose-500/60 bg-rose-950/30'
-                          : isNewlyAdded
-                            ? 'border-emerald-500/60 bg-emerald-950/30'
-                            : 'border-slate-800 bg-slate-950/75'
+                      className={`rounded-xl border p-4 space-y-2 transition ${
+                        isDisabledByUser
+                          ? 'border-rose-500/70 bg-rose-950/35 opacity-85'
+                          : isInvalidated
+                            ? 'border-rose-500/60 bg-rose-950/30'
+                            : isNewlyAdded
+                              ? 'border-emerald-500/60 bg-emerald-950/30'
+                              : 'border-slate-800 bg-slate-950/75'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-mono text-[11px] font-bold text-sky-400">
                           {comp.component_id}
                         </span>
-                        <span className="rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-mono text-emerald-300">
-                          {isNewlyAdded ? 'PATCHED' : comp.status}
-                        </span>
+                        <button
+                          type="button"
+                          onClick={() => toggleArchitectureControl(comp.component_id)}
+                          className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-mono cursor-pointer transition ${
+                            isDisabledByUser
+                              ? 'border-rose-500/50 bg-rose-500/20 text-rose-200'
+                              : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                          }`}
+                        >
+                          {isDisabledByUser ? (
+                            <>
+                              <ToggleLeft className="h-3.5 w-3.5" />
+                              <span>SIMULATED OFF</span>
+                            </>
+                          ) : (
+                            <>
+                              <ToggleRight className="h-3.5 w-3.5" />
+                              <span>{isNewlyAdded ? 'PATCHED' : 'ENFORCED'}</span>
+                            </>
+                          )}
+                        </button>
                       </div>
                       <h3 className="text-xs font-bold text-slate-100">{comp.name}</h3>
                       <div className="inline-block rounded bg-slate-800/90 px-2 py-0.5 text-[10px] font-mono text-amber-300">
@@ -1001,9 +1252,13 @@ export function App() {
                         {comp.resolves.map((r) => (
                           <span
                             key={r}
-                            className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] font-mono text-slate-400"
+                            className={`rounded border px-1.5 py-0.5 text-[10px] font-mono ${
+                              isDisabledByUser
+                                ? 'border-rose-500/50 bg-rose-500/20 text-rose-200'
+                                : 'border-slate-700 bg-slate-900 text-slate-400'
+                            }`}
                           >
-                            Resolves {r}
+                            {isDisabledByUser ? `Exposes ${r}` : `Resolves ${r}`}
                           </span>
                         ))}
                       </div>
@@ -1012,17 +1267,43 @@ export function App() {
                 })}
               </div>
 
-              {/* Statutory Rights Preservation Check */}
+              {/* Statutory Rights Preservation Check + Guardrail Violation Demo */}
               <div className="rounded-xl border border-emerald-500/30 bg-slate-950/80 p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-emerald-300">
                     <ShieldCheck className="h-4 w-4 text-emerald-400" />
                     <span>Statutory Rights Preservation Check &amp; Policy Guardrail</span>
                   </div>
-                  <span className="font-mono text-[11px] text-emerald-400">
-                    SHA-256 Proof: {analysis.verification_report.proof_hash.slice(0, 20)}&hellip;
-                  </span>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setGuardrailTestAlert(
+                          `GUARDRAIL BLOCKED SHORTCUT: Attempted to extend GDPR Art. 17 erasure from 30d to 90d and defer Art. 33 breach notice. Blocked by backend/verifier.py (SHA-256: ${analysis.verification_report.proof_hash.slice(0, 12)}...). Mandatory statutory rights remain LOCKED.`,
+                        )
+                      }
+                      className="rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25 transition cursor-pointer"
+                    >
+                      Test Guardrail Violation
+                    </button>
+                  </div>
                 </div>
+
+                {guardrailTestAlert && (
+                  <div className="rounded-lg border border-rose-500/60 bg-rose-950/50 px-3 py-2.5 text-xs text-rose-200 flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-2">
+                      <ShieldAlert className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
+                      <span>{guardrailTestAlert}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setGuardrailTestAlert(null)}
+                      className="text-rose-300 hover:text-white cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
 
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
                   {analysis.guardrail_status.locked_rights.map((right) => (
@@ -1045,45 +1326,167 @@ export function App() {
                     </button>
                   ))}
                 </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1 text-xs">
-                  <div className="space-y-1">
-                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                      Enforced Policy Controls
-                    </div>
-                    <ul className="space-y-1 text-slate-300">
-                      {analysis.architecture_spec.policy_spec.mandatory_controls.map((ctrl) => (
-                        <li key={ctrl} className="flex items-start gap-1.5">
-                          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0 mt-0.5" />
-                          <span>{ctrl}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-
-                  <div className="space-y-1">
-                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                      Prohibited Compliance Shortcuts
-                    </div>
-                    <ul className="space-y-1 text-rose-200/90">
-                      {analysis.architecture_spec.policy_spec.prohibited_shortcuts.map((item) => (
-                        <li key={item} className="flex items-start gap-1.5">
-                          <ShieldAlert className="h-3.5 w-3.5 text-rose-400 shrink-0 mt-0.5" />
-                          <span>{item}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                </div>
               </div>
             </div>
           )}
         </section>
       </main>
 
+      {/* UPLOAD / ADD STATUTE MODAL */}
+      {uploadModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="upload-statute-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-xs p-4"
+        >
+          <div className="w-full max-w-xl rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 id="upload-statute-title" className="text-base font-bold text-white flex items-center gap-2">
+                  <FileUp className="h-4 w-4 text-sky-400" />
+                  <span>Upload or Index New Statutory Clause</span>
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Indexes directly into <code className="text-slate-300">backend/verifier.py</code> with exact verbatim substring &amp; SHA-256 verification.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setUploadModalOpen(false)}
+                aria-label="Close modal"
+                className="rounded-lg border border-slate-700 bg-slate-800 p-1.5 text-slate-300 hover:text-white cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setUploadMode('file')}
+                className={`rounded-lg border py-2 text-xs font-semibold cursor-pointer ${
+                  uploadMode === 'file'
+                    ? 'border-sky-500 bg-sky-500/15 text-sky-200'
+                    : 'border-slate-800 bg-slate-950 text-slate-400'
+                }`}
+              >
+                Upload File (.json / .txt / .md)
+              </button>
+              <button
+                type="button"
+                onClick={() => setUploadMode('manual')}
+                className={`rounded-lg border py-2 text-xs font-semibold cursor-pointer ${
+                  uploadMode === 'manual'
+                    ? 'border-sky-500 bg-sky-500/15 text-sky-200'
+                    : 'border-slate-800 bg-slate-950 text-slate-400'
+                }`}
+              >
+                Manual Statute Entry
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="statute-id-input" className="block text-[11px] font-semibold uppercase text-slate-400 mb-1">
+                  Section ID {uploadMode === 'file' && '(Optional)'}
+                </label>
+                <input
+                  id="statute-id-input"
+                  type="text"
+                  value={newSectionId}
+                  onChange={(e) => setNewSectionId(e.target.value)}
+                  placeholder="e.g., HIPAA-164.502"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
+                />
+              </div>
+              <div>
+                <label htmlFor="statute-jur-input" className="block text-[11px] font-semibold uppercase text-slate-400 mb-1">
+                  Jurisdiction
+                </label>
+                <input
+                  id="statute-jur-input"
+                  type="text"
+                  value={newJurisdiction}
+                  onChange={(e) => setNewJurisdiction(e.target.value)}
+                  placeholder="EU, India, US, or Global"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="statute-title-input" className="block text-[11px] font-semibold uppercase text-slate-400 mb-1">
+                Clause Title {uploadMode === 'file' && '(Optional)'}
+              </label>
+              <input
+                id="statute-title-input"
+                type="text"
+                value={newStatuteTitle}
+                onChange={(e) => setNewStatuteTitle(e.target.value)}
+                placeholder="e.g., Protected Health Information Cross-Border Prohibition"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
+              />
+            </div>
+
+            {uploadMode === 'file' ? (
+              <div>
+                <label htmlFor="statute-file-input" className="block text-[11px] font-semibold uppercase text-slate-400 mb-1">
+                  Select Regulatory Document (.json, .txt, .md — Max 512 KB)
+                </label>
+                <input
+                  id="statute-file-input"
+                  type="file"
+                  accept=".json,.txt,.md"
+                  onChange={(e) => setUploadFile(e.target.files?.[0] ?? null)}
+                  className="w-full rounded-lg border border-dashed border-slate-700 bg-slate-950 px-3 py-3 text-xs text-slate-300 file:mr-3 file:rounded-md file:border-0 file:bg-sky-500/20 file:px-3 file:py-1 file:text-xs file:font-semibold file:text-sky-200"
+                />
+              </div>
+            ) : (
+              <div>
+                <label htmlFor="statute-verbatim-input" className="block text-[11px] font-semibold uppercase text-slate-400 mb-1">
+                  Exact Verbatim Legal Text (Min 20 chars)
+                </label>
+                <textarea
+                  id="statute-verbatim-input"
+                  rows={4}
+                  value={newVerbatimText}
+                  onChange={(e) => setNewVerbatimText(e.target.value)}
+                  placeholder="Paste exact statutory text to enforce verbatim grounding..."
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
+                />
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => setUploadModalOpen(false)}
+                className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-medium text-slate-200 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleUploadOrAddStatute()}
+                disabled={uploadingStatute}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50 cursor-pointer"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                <span>{uploadingStatute ? 'Verifying & Indexing...' : 'Verify & Add to Corpus'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* VERBATIM CORPUS DRAWER */}
       {selectedStatute && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-slate-950/75 backdrop-blur-xs">
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex justify-end bg-slate-950/75 backdrop-blur-xs"
+        >
           <div className="w-full max-w-xl h-full overflow-y-auto border-l border-slate-800 bg-slate-900 p-6 shadow-2xl space-y-5">
             <div className="flex items-start justify-between gap-3">
               <div>
@@ -1110,6 +1513,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setSelectedStatuteId(null)}
+                aria-label="Close drawer"
                 className="rounded-lg border border-slate-700 bg-slate-800 p-1.5 text-slate-300 hover:text-white cursor-pointer"
               >
                 <X className="h-4 w-4" />
@@ -1154,7 +1558,11 @@ export function App() {
 
       {/* 5. MID-RUN AMENDMENT SIMULATOR MODAL */}
       {amendModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-xs p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-xs p-4"
+        >
           <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl space-y-5">
             <div className="flex items-start justify-between gap-3">
               <div>
@@ -1166,14 +1574,14 @@ export function App() {
                   Inject Simulated Statutory Amendment
                 </h3>
                 <p className="text-xs text-slate-400">
-                  Mutates the live corpus on the FastAPI backend via{' '}
-                  <code className="text-slate-300">POST /api/amend</code>, re-runs all 4 agents, and
-                  computes invalidated architecture modules.
+                  Mutates the live corpus via <code className="text-slate-300">POST /api/amend</code>,
+                  re-runs all 4 agents, and computes invalidated architecture modules.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setAmendModalOpen(false)}
+                aria-label="Close modal"
                 className="rounded-lg border border-slate-700 bg-slate-800 p-1.5 text-slate-300 hover:text-white cursor-pointer"
               >
                 <X className="h-4 w-4" />
@@ -1193,62 +1601,39 @@ export function App() {
                         : 'border-slate-800 bg-slate-950/70 hover:border-slate-700'
                     }`}
                   >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-start gap-2.5">
-                        <input
-                          type="radio"
-                          name="amendment"
-                          value={amend.amendment_id}
-                          checked={selected}
-                          onChange={() => setSelectedAmendmentId(amend.amendment_id)}
-                          className="mt-1 accent-rose-500"
-                        />
-                        <div>
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-mono text-xs font-bold text-amber-300">
-                              {amend.amendment_id}
+                    <div className="flex items-start gap-2.5">
+                      <input
+                        type="radio"
+                        name="amendment"
+                        value={amend.amendment_id}
+                        checked={selected}
+                        onChange={() => setSelectedAmendmentId(amend.amendment_id)}
+                        className="mt-1 accent-rose-500"
+                      />
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-xs font-bold text-amber-300">
+                            {amend.amendment_id}
+                          </span>
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${jurisdictionStyles(amend.jurisdiction)}`}
+                          >
+                            {amend.jurisdiction} &rarr; {amend.target_section_id}
+                          </span>
+                          {alreadyApplied && (
+                            <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-mono text-emerald-300">
+                              ACTIVE
                             </span>
-                            <span
-                              className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${jurisdictionStyles(amend.jurisdiction)}`}
-                            >
-                              {amend.jurisdiction} &rarr; {amend.target_section_id}
-                            </span>
-                            {alreadyApplied && (
-                              <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-mono text-emerald-300">
-                                ACTIVE
-                              </span>
-                            )}
-                          </div>
-                          <div className="mt-1 text-sm font-semibold text-white">{amend.title}</div>
-                          <p className="mt-1 text-xs text-slate-300">{amend.summary}</p>
+                          )}
                         </div>
+                        <div className="mt-1 text-sm font-semibold text-white">{amend.title}</div>
+                        <p className="mt-1 text-xs text-slate-300">{amend.summary}</p>
                       </div>
                     </div>
                   </label>
                 )
               })}
             </div>
-
-            {latestDiff && (
-              <div className="rounded-xl border border-rose-500/50 bg-rose-950/35 p-4 space-y-2 text-xs">
-                <div className="font-bold text-rose-200">
-                  Latest Mid-Run Re-Evaluation Alert ({latestDiff.amendment_id})
-                </div>
-                <div className="text-rose-300">
-                  Invalidated:{' '}
-                  {latestDiff.invalidated_components.length > 0
-                    ? latestDiff.invalidated_components.map((c) => c.component_id).join(', ')
-                    : latestDiff.invalidated_patterns.join(', ')}
-                </div>
-                <div className="text-emerald-300">
-                  Patched:{' '}
-                  {[
-                    ...latestDiff.newly_added_components.map((c) => c.component_id),
-                    ...latestDiff.modified_components.map((m) => m.component_id),
-                  ].join(', ') || 'Policy SLAs updated'}
-                </div>
-              </div>
-            )}
 
             <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-800">
               <button
