@@ -40,7 +40,7 @@ import type {
   StatuteClause,
 } from './types'
 
-const API_BASE = 'http://localhost:8000'
+const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000'
 const ALL_JURISDICTIONS: Jurisdiction[] = ['EU', 'India', 'US']
 const MANDATORY_DISCLAIMER = 'COMPLIANCE-ENGINEERING DRAFT ONLY — NOT FORMAL LEGAL COUNSEL'
 
@@ -305,7 +305,7 @@ export function App() {
           setErrorMsg(
             err instanceof Error
               ? err.message
-              : 'Failed to connect to FastAPI backend at http://localhost:8000',
+              : `Failed to connect to FastAPI backend at ${API_BASE}`,
           )
         }
       } finally {
